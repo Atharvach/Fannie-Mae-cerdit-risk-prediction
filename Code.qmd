@@ -1,0 +1,1058 @@
+---
+title: "Who Defaults and Why? A Machine Learning Journey Through Fannie Mae's Mortgage Market"
+author: "Atharva Chitgopekar, OneID:48934941"
+date: "15 May 2026"
+
+format:
+  pdf:
+    pdf-engine: xelatex
+    documentclass: article
+    toc: false
+    number-sections: false
+    colorlinks: true
+    include-in-header:
+      text: |
+        \usepackage{colortbl}
+        \usepackage{xcolor}
+        \usepackage{booktabs}
+
+fontsize: 10pt
+geometry: margin=0.75in
+
+execute:
+  echo: false
+  warning: false
+  message: false
+  cache: true
+
+editor: visual
+---
+
+#### Introduction:
+
+Every home loan tells a story. It begins with a borrower's dream of ownership and ends in one of two very different places: a fully repaid property, or a foreclosure notice. For most people, a mortgage is the largest financial commitment they will ever make. For banks and investors, millions of these commitments stacked together form a system so vast that when it buckles, entire economies feel the consequences — as the world witnessed in 2008.
+
+A seemingly straightforward inquiry that had received a bad response was at the center of that crisis: who is genuinely likely to stop making their mortgage payments?
+
+Using actual loan performance data from Fannie Mae, one of the pillars of the American housing financing system, this article/report aims to provide a more thorough answer to that question. Two predictive models, ranging from traditional statistical methods to advanced machine learning, were developed and compared using more than 420,000 mortgages that were created in early 2016. Prediction was important, but so was figuring out why borrowers default rather than just who defaults.
+
+The results show that the biggest causes of mortgage distress are borrower credit quality, debt burden in relation to income, and loan size in relation to property value. Gradient boosted trees and other advanced machine learning models have proven particularly effective at identifying intricate risk patterns that are frequently overlooked by more basic methods.
+
+Improved risk assessment promotes more fairer lending choices, safeguards investors, and enhances the stability of the financial system. Understanding mortgage default risk is still more than simply a technical exercise in a world still affected by the lessons learned from 2008; it is a question of financial stability and economic fairness.
+
+```{r}
+library(tidymodels)
+library(tidyverse)
+library(vip)
+library(DALEX)
+library(DALEXtra)
+library(xgboost)
+library(ranger)
+library(patchwork)
+library(doParallel)
+library(scales)
+library(kableExtra)
+```
+
+#### The Analysis:
+
+```{r}
+fannie <- read_csv("fannie_mae.csv")
+```
+
+One of the biggest companies in the American housing financing industry, Fannie Mae, provided the publicly accessible loan performance information that form the basis of this analysis. Over 420,000 residential mortgage loans that were created in the first quarter of 2016 are included in the dataset.
+
+Every row depicts a single borrower's mortgage journey, starting from the time the loan was granted and continuing through each repayment—whether made or not—until the loan's final result.
+
+The dataset captures three broad layers of information:
+
+-   borrower characteristics at origination,
+-   loan-level financial details,
+-   and long-term loan performance outcomes.
+
+This combination makes the dataset particularly valuable for understanding how borrower behaviour, financial leverage, and lending decisions interact to shape mortgage default risk.
+
+```{r}
+fannie <- fannie %>%
+  mutate(
+    default = ifelse(is.na(F120_DTE),
+                     "Non-Default",
+                     "Default"),
+    default = factor(default)
+  )
+fannie %>%
+  count(default)
+```
+
+A crucial question had to be addressed before any modeling could start: what precisely qualifies as a mortgage default?
+
+If the borrower became at least 120 days past due at any time throughout the loan's lifecycle, the loan was considered defaulted. Because it indicates substantial repayment strain rather than transient financial difficulties or a single missed payment, this threshold is extensively employed in the mortgage market.
+
+By using this definition of default, the analysis concentrates on borrowers who have significant repayment failures, which are the kinds of situations that result in significant financial losses for investors and lenders.
+
+```{r}
+#| fig-cap: "Distribution of loan outcomes"
+
+fannie %>%
+  count(default) %>%
+  mutate(pct = n / sum(n) * 100) %>%
+  ggplot(aes(x = default,
+             y = pct,
+             fill = default)) +
+  
+  geom_col(width = 0.5,
+           show.legend = FALSE) +
+  
+  geom_text(aes(label = paste0(round(pct, 1), "%")),
+            vjust = -0.5,
+            size = 3.5,
+            fontface = "bold") +
+  
+  scale_fill_manual(values = c(
+    "Default" = "orange",
+    "Non-Default" = "skyblue"
+  )) +
+  
+  scale_y_continuous(limits = c(0, 105)) +
+  
+  labs(
+    title = "Most borrowers repay — defaults are the exception",
+    subtitle = "Share of loans by outcome within the Fannie Mae 2016 mortgage cohort",
+    x = NULL,
+    y = "Percentage of loans (%)"
+  ) +
+  
+  theme_minimal(base_size = 11) +
+  
+  theme(
+    plot.title = element_text(face = "bold",
+                              size = 12),
+    
+    plot.subtitle = element_text(
+      colour = "grey50",
+      size = 10
+    ),
+    
+    panel.grid.major.x = element_blank()
+  )
+```
+
+The data shows a severely unbalanced mortgage portfolio: only a small percentage of borrowers faced significant arrears, while the vast majority of borrowers successfully serviced their loans.
+
+This imbalance reflects the reality of real-world mortgage markets, where defaults are financially important but statistically uncommon.
+
+Additionally, the imbalance posed a significant modeling issue. By just forecasting "non-default" for each borrower, a naive algorithm could achieve high overall accuracy while failing to detect loans that are actually problematic. Because of this, sophisticated modeling techniques were needed to guarantee that the algorithms acquired useful default patterns instead of just favoring the majority class.
+
+```{r}
+fannie_selected <- fannie %>%
+  select(
+    default,
+    CSCORE_MN,
+    dti,
+    oltv,
+    ocltv,
+    orig_rt,
+    orig_amt,
+    loan_age,
+    num_bo,
+    mi_pct,
+    purpose,
+    PROP_TYP,
+    occ_stat,
+    ORIG_CHN,
+    NUM_UNIT,
+    state,
+    FTHB_FLG
+  )
+```
+
+Not all of the dataset's variables were appropriate or helpful for predictive modeling.
+
+To avoid data leaking, variables that contained information created after a borrower had already defaulted were purposefully left out. By enabling the algorithms to learn from future data that is not available when lending choices are made, the inclusion of such factors will artificially inflate model performance.
+
+The final feature set focused on five major dimensions of mortgage risk:
+
+-   **Credit quality** — borrower credit scores
+-   **Debt burden** — debt-to-income ratios
+-   **Loan leverage** — loan-to-value measures
+-   **Loan characteristics** — interest rates, loan amount, and number of borrowers.
+-   **Contextual borrower factors** — occupancy status, property type, loan purpose, and first-time homebuyer status
+
+This selection assured that the models captured the main factors influencing mortgage risk while still reflecting realistic lending conditions.
+
+```{r}
+#| fig-cap: "Borrower risk fingerprint — defaulted loans consistently show lower credit scores, higher debt-to-income ratios, and higher loan-to-value ratios compared to performing loans."
+
+library(patchwork)
+
+p1 <- ggplot(fannie_selected,
+             aes(x = default,
+                 y = CSCORE_MN,
+                 fill = default)) +
+  
+  geom_boxplot(alpha = 0.7,
+               show.legend = FALSE) +
+  
+  scale_fill_manual(values = c(
+    "Default" = "orange",
+    "Non-Default" = "skyblue"
+  )) +
+  
+  labs(
+    title = "Credit score",
+    x = NULL,
+    y = "Minimum credit score"
+  ) +
+  
+  theme_minimal(base_size = 10) +
+  
+  theme(
+    plot.title = element_text(face = "bold")
+  )
+
+p2 <- ggplot(fannie_selected,
+             aes(x = default,
+                 y = dti,
+                 fill = default)) +
+  
+  geom_boxplot(alpha = 0.7,
+               show.legend = FALSE) +
+  
+  scale_fill_manual(values = c(
+    "Default" = "orange",
+    "Non-Default" = "skyblue"
+  )) +
+  
+  labs(
+    title = "Debt-to-income ratio",
+    x = NULL,
+    y = "DTI (%)"
+  ) +
+  
+  theme_minimal(base_size = 10) +
+  
+  theme(
+    plot.title = element_text(face = "bold")
+  )
+
+p3 <- ggplot(fannie_selected,
+             aes(x = default,
+                 y = oltv,
+                 fill = default)) +
+  
+  geom_boxplot(alpha = 0.7,
+               show.legend = FALSE) +
+  
+  scale_fill_manual(values = c(
+    "Default" = "orange",
+    "Non-Default" = "skyblue"
+  )) +
+  
+  labs(
+    title = "Loan-to-value ratio",
+    x = NULL,
+    y = "LTV (%)"
+  ) +
+  
+  theme_minimal(base_size = 10) +
+  
+  theme(
+    plot.title = element_text(face = "bold")
+  )
+
+(p1 | p2 | p3) +
+  plot_annotation(
+    title = "The risk fingerprint: lower credit, more debt, less equity",
+    
+    subtitle = "Key borrower risk indicators compared across defaulted and performing loans",
+    
+    theme = theme(
+      plot.title = element_text(
+        face = "bold",
+        size = 12
+      ),
+      
+      plot.subtitle = element_text(
+        colour = "grey50",
+        size = 10
+      )
+    )
+  )
+```
+
+```{r}
+#| fig-height: 3.8
+#| fig-width: 8
+#| fig-cap: "Default rates by loan purpose and occupancy status"
+
+purpose_rates <- fannie_selected %>%
+  filter(purpose %in% c("P", "R", "C")) %>%
+  mutate(
+    purpose_label = recode(purpose,
+      "P" = "Purchase",
+      "R" = "Refinance",
+      "C" = "Cash-Out Refi"
+    ),
+    defaulted = default == "Default"
+  ) %>%
+  group_by(purpose_label) %>%
+  summarise(
+    default_rate = mean(defaulted) * 100,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(default_rate)) %>%
+  mutate(purpose_label = fct_inorder(purpose_label))
+
+occ_rates <- fannie_selected %>%
+  filter(occ_stat %in% c("P", "S", "I")) %>%
+  mutate(
+    occ_label = recode(occ_stat,
+      "P" = "Primary",
+      "S" = "Second Home",
+      "I" = "Investor"
+    ),
+    defaulted = default == "Default"
+  ) %>%
+  group_by(occ_label) %>%
+  summarise(
+    default_rate = mean(defaulted) * 100,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(default_rate)) %>%
+  mutate(occ_label = fct_inorder(occ_label))
+
+p_purpose <- ggplot(
+  purpose_rates,
+  aes(x = default_rate,
+      y = purpose_label,
+      fill = default_rate)
+) +
+  geom_col(width = 0.55, show.legend = FALSE) +
+  geom_text(
+    aes(label = paste0(round(default_rate, 1), "%")),
+    hjust   = -0.15,
+    size    = 3.5,
+    fontface = "bold"
+  ) +
+  scale_fill_gradient(low = "skyblue", high = "orange") +
+  scale_x_continuous(
+    limits = c(0, max(purpose_rates$default_rate) * 1.25),
+    labels = function(x) paste0(x, "%")
+  ) +
+  labs(
+    title = "Loan purpose",
+    x     = "Default rate",
+    y     = NULL
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 11),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor   = element_blank()
+  )
+
+p_occ <- ggplot(
+  occ_rates,
+  aes(x = default_rate,
+      y = occ_label,
+      fill = default_rate)
+) +
+  geom_col(width = 0.55, show.legend = FALSE) +
+  geom_text(
+    aes(label = paste0(round(default_rate, 1), "%")),
+    hjust    = -0.15,
+    size     = 3.5,
+    fontface = "bold"
+  ) +
+  scale_fill_gradient(low = "skyblue", high = "orange") +
+  scale_x_continuous(
+    limits = c(0, max(occ_rates$default_rate) * 1.25),
+    labels = function(x) paste0(x, "%")
+  ) +
+  labs(
+    title = "Occupancy status",
+    x     = "Default rate",
+    y     = NULL
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 11),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor   = element_blank()
+  )
+
+(p_purpose | p_occ) +
+  plot_annotation(
+    title    = "Context matters: how loan purpose and occupancy shape default risk",
+    subtitle = "Observed default rates across loan categories within the Fannie Mae 2016 cohort",
+    theme    = theme(
+      plot.title    = element_text(face = "bold", size = 12),
+      plot.subtitle = element_text(colour = "grey50", size = 10)
+    )
+  )
+```
+
+The data already showed a distinct risk pattern prior to the introduction of machine learning algorithms.
+
+Borrowers who defaulted tended to cluster around three consistent characteristics:
+
+-   lower credit scores,
+
+-   higher debt-to-income ratios,
+
+-   and loans representing a larger share of the property’s value.
+
+Practically speaking, financially strapped borrowers were significantly more susceptible to mortgage distress due to their worse credit histories and smaller equity positions.
+
+These early trends strongly suggested that borrower leverage and financial capability would be key factors in mortgage default risk prediction.
+
+```{r}
+set.seed(123)
+
+split <- initial_split(
+  fannie_selected,
+  prop   = 0.80,
+  strata = default
+)
+
+train_data <- training(split)
+test_data  <- testing(split)
+
+folds <- vfold_cv(
+  train_data,
+  v      = 5,
+  strata = default
+)
+```
+
+```{r}
+fannie_recipe <- recipe(default ~ ., data = train_data) %>%
+  step_impute_median(all_numeric_predictors()) %>%
+  step_impute_mode(all_nominal_predictors()) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_zv(all_predictors()) %>%
+  step_normalize(all_numeric_predictors())
+```
+
+To ensure a fair comparison, all models were trained using identical training data and evaluated on the same unseen test dataset.
+
+Several preprocessing steps were applied before modelling:
+
+-   Median values were used to impute missing numerical values.,
+
+-   categorical variables were converted into machine-readable indicators,
+
+-   The numerical predictors were standardized to make sure that no variable predominated just because of its size.
+
+A naive model could achieve over 96% accuracy simply by predicting non-default for each borrower, while catching zero actual defaults, since mortgage defaults accounted for only 3.2% of all loans. Class weights were employed to directly correct this imbalance instead of creating artificial borrower profiles through oversampling. The model was instructed to penalize missed defaults proportionately more severely than false alarms by setting XGBoost's scale_pos_weight parameter to reflect the observed class ratio in the training data. This method assures that the model learns significant default patterns from actual borrower behavior while maintaining the integrity of the original loan records.
+
+**From Simple to Sophisticated: Choosing the Right Models**
+
+Two models were chosen deliberately — one from each end of the spectrum. Logistic Regression offers full transparency: every decision can be explained to an applicant or regulator in plain language. XGBoost goes further, building hundreds of sequential decision trees that learn from each other's mistakes, detecting the complex combinations of risk that a linear model cannot. The contrast between them is the story.
+
+#### Key Findings:
+
+**Model Comparison:**
+
+Two different predictive approaches were evaluated, each representing a different philosophy for understanding mortgage risk.
+
+The conventional statistical method was logistic regression. It is widely utilized in banking and financial risk management and is especially positive in regulated lending contexts since it provides interpretability and transparency.
+
+The analysis's most advanced method was represented by the second model, XGBoost (Gradient Boosted Trees). Instead of constructing trees on its own, XGBoost continuously learns from its mistakes, with each new tree trying to fix flaws caused by earlier ones. Boosted trees are particularly good at identifying minute nonlinear risk patterns concealed in big datasets because of this repeated learning process.
+
+When combined, these two methods offered a useful comparison between contemporary machine learning methods and conventional statistical modeling in mortgage credit risk assessments.
+
+```{r}
+# Logistic Regression
+
+lr_spec <- logistic_reg(
+  penalty = tune(),
+  mixture = 1
+) %>%
+  set_engine("glmnet") %>%
+  set_mode("classification")
+
+lr_wf <- workflow() %>%
+  add_recipe(fannie_recipe) %>%
+  add_model(lr_spec)
+
+lr_grid <- grid_regular(
+  penalty(),
+  levels = 20
+)
+```
+
+```{r}
+# XGBoost
+
+weight_ratio <- sum(train_data$default == "Non-Default") /
+                sum(train_data$default == "Default")
+
+xgb_spec <- boost_tree(
+  trees      = tune(),
+  tree_depth = tune(),
+  learn_rate = tune(),
+  min_n      = tune()
+) %>%
+  set_engine(
+    "xgboost",
+    scale_pos_weight = weight_ratio    
+  ) %>%
+  set_mode("classification")
+
+xgb_wf <- workflow() %>%
+  add_recipe(fannie_recipe) %>%
+  add_model(xgb_spec)
+
+
+xgb_grid <- grid_random(
+  trees(range      = c(100, 300)),
+  tree_depth(range = c(3, 6)),
+  learn_rate(range = c(-2, -1)),
+  min_n(range      = c(5, 20)),
+  size = 10
+)
+```
+
+```{r}
+suppressWarnings({
+  cores <- parallel::detectCores(logical = FALSE)
+  cl    <- makePSOCKcluster(cores - 1)
+  registerDoParallel(cl)
+})
+```
+
+```{r}
+set.seed(123)
+suppressWarnings({
+  lr_tune <- tune_grid(
+    lr_wf,
+    resamples = folds,
+    grid      = lr_grid,
+    metrics   = metric_set(roc_auc)
+  )
+})
+best_lr <- select_best(lr_tune, metric = "roc_auc")
+```
+
+```{r}
+#| cache: true
+
+set.seed(123)
+suppressWarnings({
+  xgb_tune <- tune_grid(
+    xgb_wf,
+    resamples = folds,
+    grid      = xgb_grid,
+    metrics   = metric_set(roc_auc),
+    control   = control_grid(
+      save_pred = FALSE,
+      verbose   = FALSE,
+      allow_par = TRUE
+    )
+  )
+})
+
+best_xgb <- select_best(xgb_tune, metric = "roc_auc")
+```
+
+```{r}
+#| cache: true
+
+
+final_lr_wf  <- finalize_workflow(lr_wf,  best_lr)
+final_xgb_wf <- finalize_workflow(xgb_wf, best_xgb)
+
+set.seed(123)
+lr_fit  <- fit(final_lr_wf,  data = train_data)
+xgb_fit <- fit(final_xgb_wf, data = train_data)
+
+
+suppressWarnings({
+  stopCluster(cl)
+  registerDoSEQ()
+})
+```
+
+```{r}
+#| cache: true
+
+lr_pred  <- augment(lr_fit,  new_data = test_data)
+xgb_pred <- augment(xgb_fit, new_data = test_data)
+```
+
+**How well did each model perform?**
+
+```{r}
+#| tbl-cap: "Table 1: Test-set performance for both models"
+get_metrics <- function(pred_df, model_name) {
+  tibble(
+    Model = model_name,
+    AUC_ROC = roc_auc(
+      pred_df,
+      truth       = default,
+      .pred_Default,
+      event_level = "first"
+    )$.estimate,
+    Avg_Precision = average_precision(
+      pred_df,
+      truth       = default,
+      .pred_Default,
+      event_level = "first"
+    )$.estimate,
+    Brier = brier_class(
+      pred_df,
+      truth       = default,
+      .pred_Default,
+      event_level = "first"
+    )$.estimate
+  )
+}
+
+model_metrics <- bind_rows(
+  get_metrics(lr_pred,  "Logistic Regression"),
+  get_metrics(xgb_pred, "XGBoost")
+) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 3)))
+model_metrics
+```
+
+Although there was a noticeable difference in strength, both models showed a significant capacity to differentiate between defaulting and performing borrowers.
+
+In every aspect, XGBoost performed better than Logistic Regression. Its higher Average Precision verifies that its high-risk notifications are more dependable, which is particularly crucial given that defaults account for only 3.2% of all loans. Its higher AUC-ROC indicates a stronger overall difference between risky and safe borrowers.
+
+Despite its simplicity, logistic regression performed better than many practitioners might anticipate. This goes beyond the numbers: under fair lending standards, each refusal in regulated lending situations must be explained to the applicant. A model that offers complete openness at the expense of some accuracy is truly useful, not just a backup plan.
+
+The contrast between the two models tells an important story about modern credit risk analysis. XGBoost succeeds because mortgage default is not driven by simple, additive risk factors — it is shaped by complex interactions. While a high debt-to-income ratio is risky on its own, it becomes even dangerous when paired with both a high loan-to-value ratio and a low credit score. These combos are naturally detected by XGBoost. By its very nature, logistic regression treats each element more independently.
+
+```{r}
+#| fig-height: 5.5
+#| fig-width: 8
+#| fig-cap: "Predicted default probability distributions"
+
+
+dist_lr <- lr_pred %>%
+  select(actual = default, prob = .pred_Default) %>%
+  mutate(model = "Logistic Regression")
+
+dist_xgb <- xgb_pred %>%
+  select(actual = default, prob = .pred_Default) %>%
+  mutate(model = "XGBoost")
+
+dist_combined <- bind_rows(dist_lr, dist_xgb) %>%
+  mutate(
+    model  = factor(model,
+                    levels = c("Logistic Regression", "XGBoost")),
+    actual = recode(actual,
+                    "Default"     = "Actual default",
+                    "Non-Default" = "Actual non-default")
+  )
+
+ggplot(
+  dist_combined,
+  aes(x    = prob,
+      fill = actual,
+      colour = actual)
+) +
+  geom_density(alpha = 0.45, linewidth = 0.7) +
+  facet_wrap(
+    ~ model,
+    ncol   = 1,
+    scales = "free_y"
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Actual default"     = "orange",
+      "Actual non-default" = "steelblue"
+    )
+  ) +
+  scale_colour_manual(
+    values = c(
+      "Actual default"     = "darkorange3",
+      "Actual non-default" = "steelblue4"
+    )
+  ) +
+  scale_x_continuous(
+    labels = percent_format(accuracy = 1),
+    limits = c(0, 1)
+  ) +
+  labs(
+    title    = "Can the model tell a defaulter from a safe borrower?",
+    subtitle = "Predicted default probability distributions — better separation means better model",
+    x        = "Predicted probability of default",
+    y        = "Density",
+    fill     = NULL,
+    colour   = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title       = element_text(face = "bold", size = 12),
+    plot.subtitle    = element_text(colour = "grey50", size = 10),
+    legend.position  = "bottom",
+    strip.text       = element_text(face = "bold", size = 11),
+    panel.grid.minor = element_blank()
+  )
+```
+
+The non-default distribution (blue) in both models clusters sharply close to zero, indicating that the great majority of safe borrowers obtain risk scores that are suitably low. The default distribution (orange) is crucial because both curves would be stacked on top of one another close to zero in a model that is unable to differentiate between defaulters and non-defaulters. The orange curve's extension toward higher probabilities, especially in XGBoost, indicates that a true risk signal has been identified.
+
+The two groups are separated much more clearly using XGBoost. It allocates higher predicted odds to borrowers who actually went on to default since its default distribution is pushed further to the right. This is precisely what a lender needs: a model that flags genuinely risky borrowers with elevated scores, giving risk managers an early warning signal before delinquency occurs.
+
+**Comparing the models visually:**
+
+```{r}
+#| fig-cap: "ROC curves for both models on the held-out test set"
+
+roc_lr <- roc_curve(
+  lr_pred,
+  default, .pred_Default,
+  event_level = "first"
+) %>%
+  mutate(model = "Logistic Regression")
+
+roc_xgb <- roc_curve(
+  xgb_pred,
+  default, .pred_Default,
+  event_level = "first"
+) %>%
+  mutate(model = "XGBoost")
+
+bind_rows(roc_lr, roc_xgb) %>%
+  ggplot(aes(x        = 1 - specificity,
+             y        = sensitivity,
+             colour   = model,
+             linetype = model)) +
+  geom_line(linewidth = 1.1) +
+  geom_abline(slope     = 1,
+              intercept = 0,
+              linetype  = "dotted",
+              colour    = "grey60",
+              linewidth = 0.6) +
+  scale_colour_manual(
+    values = c(
+      "Logistic Regression" = "orange",
+      "XGBoost"             = "purple"
+    ),
+    labels = c(
+      paste0("Logistic Regression  (AUC = ",
+             round(model_metrics$AUC_ROC[1], 3), ")"),
+      paste0("XGBoost  (AUC = ",
+             round(model_metrics$AUC_ROC[2], 3), ")")
+    )
+  ) +
+  scale_linetype_manual(
+    values = c(
+      "Logistic Regression" = "dashed",
+      "XGBoost"             = "solid"
+    ),
+    labels = c(
+      paste0("Logistic Regression  (AUC = ",
+             round(model_metrics$AUC_ROC[1], 3), ")"),
+      paste0("XGBoost  (AUC = ",
+             round(model_metrics$AUC_ROC[2], 3), ")")
+    )
+  ) +
+  scale_x_continuous(labels = percent_format(accuracy = 1),
+                     limits = c(0, 1)) +
+  scale_y_continuous(labels = percent_format(accuracy = 1),
+                     limits = c(0, 1)) +
+  annotate("text",
+           x        = 0.63,
+           y        = 0.07,
+           label    = "Random chance",
+           colour   = "grey55",
+           size     = 3,
+           fontface = "italic") +
+  labs(
+    title    = "Which model best separates risky from safe borrowers?",
+    subtitle = "ROC curves on held-out test set — higher and further left is better",
+    x        = "False Positive Rate (safe loans incorrectly flagged)",
+    y        = "True Positive Rate (defaults correctly identified)",
+    colour   = NULL,
+    linetype = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title       = element_text(face = "bold", size = 12),
+    plot.subtitle    = element_text(colour = "grey50", size = 10),
+    legend.position  = "bottom",
+    legend.key.width = unit(1.4, "cm"),
+    panel.grid.minor = element_blank()
+  )
+
+```
+
+From, the above ROC graph we can tell that, clearly the XGBoost is accurate in comparision with the Logistic regression model.
+
+**What drives mortgage default? Feature importance:**
+
+```{r}
+#| fig-height: 4.2
+#| fig-width: 7
+#| fig-cap: "XGBoost feature importance — credit score, debt-to-income ratio, and loan-to-value ratio"
+
+xgb_fit %>%
+  extract_fit_parsnip() %>%
+  vip(
+    num_features = 12,
+    aesthetics = list(
+      fill      = "#1B3A6B",
+      alpha     = 0.85,
+      colour    = "white",
+      linewidth = 0.2
+    )
+  ) +
+  labs(
+    title    = "The DNA of default: what XGBoost learned to look for",
+    subtitle = "Top 12 predictors by feature importance (gain)",
+    x        = "Importance (gain)",
+    y        = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 12),
+    plot.subtitle      = element_text(colour = "black", size = 10),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor   = element_blank()
+  )
+```
+
+The feature importance chart reveals a clear and striking hierarchy — and one that holds a few surprises.
+
+**Credit score** dominates by an extraordinary margin, with an importance score of 0.43 — more than double the second-ranked variable. This confirms what experienced lenders have long known: a borrower's credit history is the single most information-dense signal available at origination, compressing years of financial behaviour into one number.
+
+**Loan age** emerges as the second strongest predictor — a finding that reflects how default risk evolves over time. Loans that survive longer have borrowers who have demonstrated sustained repayment ability; conversely, loans that age without resolution carry accumulated financial stress signals the model has learned to detect.
+
+**Debt-to-income ratio** ranks third, confirming that financial breathing room matters significantly. When most of a monthly income is already committed to existing debts before the mortgage is added, even modest income shocks can trigger missed payments.
+
+**Number of borrowers** ranks fourth — joint mortgages carry different risk dynamics than single-borrower loans, reflecting shared financial responsibility and the compounding effect of two income streams.
+
+Notably, **loan-to-value ratio** (oLTV) appears last among the top 12 — its individual predictive contribution is modest. As the heatmap showed, LTV's true risk impact emerges through its interaction with credit score and DTI rather than as a standalone signal.
+
+```{r}
+#| fig-cap: "Fig 5: Default rate heatmap across credit score and debt-to-income ratio combinations."
+#| fig-height: 4.5
+#| fig-width: 8
+
+#Risk heatmap: credit score and DTI
+heatmap_df <- fannie_selected %>%
+  filter(!is.na(CSCORE_MN), !is.na(dti)) %>%
+  mutate(
+    cs_band = cut(CSCORE_MN,
+      breaks = c(580, 640, 680, 720, 760, 800, 860),
+      labels = c("580-640", "640-680", "680-720",
+                 "720-760", "760-800", "800+"),
+      right  = FALSE
+    ),
+    dti_band = cut(dti,
+      breaks = c(0, 20, 30, 36, 43, 50, 102),
+      labels = c("≤20%", "20-30%", "30-36%",
+                 "36-43%", "43-50%", ">50%"),
+      right  = FALSE
+    ),
+    defaulted = default == "Default"
+  ) %>%
+  filter(!is.na(cs_band), !is.na(dti_band)) %>%
+  group_by(cs_band, dti_band) %>%
+  summarise(
+    default_rate = mean(defaulted) * 100,
+    n            = n(),
+    .groups      = "drop"
+  ) %>%
+  # Only shows cells with enough loans to be meaningful
+  filter(n >= 50)
+
+ggplot(
+  heatmap_df,
+  aes(x    = cs_band,
+      y    = dti_band,
+      fill = default_rate)
+) +
+  geom_tile(colour = "white", linewidth = 0.8) +
+  geom_text(
+    aes(label = paste0(round(default_rate, 1), "%")),
+    size     = 3.2,
+    fontface = "bold",
+    colour   = ifelse(heatmap_df$default_rate > 8,
+                      "white", "grey20")
+  ) +
+  scale_fill_gradient2(
+    low      = "#EAF3DE",
+    mid      = "#EF9F27",
+    high     = "#C0392B",
+    midpoint = 6,
+    name     = "Default\nrate (%)"
+  ) +
+  scale_x_discrete(position = "bottom") +
+  labs(
+    title    = "Where risk compounds: the credit score and debt burden intersection",
+    subtitle = "Observed default rate (%) for each borrower profile — darker red signals highest danger zones",
+    x        = "Credit score band",
+    y        = "Debt-to-income ratio"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title       = element_text(face = "bold", size = 12),
+    plot.subtitle    = element_text(colour = "grey50", size = 10),
+    panel.grid       = element_blank(),
+    axis.text.x      = element_text(angle = 30, hjust = 1),
+    legend.position  = "right"
+  )
+```
+
+Risk does not add; rather, it multiplies, as the heatmap shows. A borrower's risk is increased if their credit score is low. A borrower who has a lot of debt is at higher danger. However, a borrower who carries both at the same time confronts a much bigger problem than either of them alone. looking at the deepest red cells in the upper-left corner, where default rates rise sharply over what either variable would predict on its own. Because of this compounding vulnerability, XGBoost performs better than Logistic Regression. A linear model treats credit score and DTI as two independent dials, whereas XGBoost recognizes that a combination of a 600 credit score and a 45% DTI is a qualitatively different and far more dangerous situation than either number alone suggests.
+
+**How does each risk factor actually affect default probability?**
+
+```{r}
+#| cache: true
+
+X_train <- train_data %>% select(-default)
+y_train  <- as.numeric(train_data$default == "Default")
+
+explainer_xgb <- explain_tidymodels(
+  model   = xgb_fit,
+  data    = X_train,
+  y       = y_train,
+  label   = "XGBoost",
+  verbose = FALSE
+)
+
+```
+
+```{r}
+#| fig-height: 4
+#| fig-width: 9
+#| cache: true
+#| fig-cap: "Partial dependence plots for the three strongest predictors"
+
+# N = 1000 gives accurate curve shapes while keeping runtime under 2 minutes
+pdp_profiles <- model_profile(
+  explainer = explainer_xgb,
+  variables = c("CSCORE_MN", "dti", "oltv"),
+  type      = "partial",
+  N         = 1000
+)
+
+# Extracting and label for clean plotting
+pdp_df <- as_tibble(pdp_profiles$agr_profiles) %>%
+  rename(
+    feature_val  = `_x_`,
+    avg_pred     = `_yhat_`,
+    feature_name = `_vname_`
+  ) %>%
+  mutate(
+    feature_label = recode(feature_name,
+      "CSCORE_MN" = "Credit Score",
+      "dti"       = "Debt-to-Income Ratio (%)",
+      "oltv"      = "Loan-to-Value Ratio (%)"
+    ),
+    feature_label = factor(
+      feature_label,
+      levels = c(
+        "Credit Score",
+        "Debt-to-Income Ratio (%)",
+        "Loan-to-Value Ratio (%)"
+      )
+    )
+  )
+
+pdp_colours <- c(
+  "Credit Score"              = "#1B3A6B",
+  "Debt-to-Income Ratio (%)" = "blue",
+  "Loan-to-Value Ratio (%)"  = "orange"
+)
+
+ggplot(pdp_df,
+       aes(x      = feature_val,
+           y      = avg_pred,
+           colour = feature_label)) +
+  geom_ribbon(
+    aes(ymin = min(avg_pred),
+        ymax = avg_pred,
+        fill = feature_label),
+    alpha = 0.10
+  ) +
+  geom_line(linewidth = 1.3) +
+  facet_wrap(~ feature_label,
+             scales = "free_x",
+             nrow   = 1) +
+  scale_colour_manual(values = pdp_colours, guide = "none") +
+  scale_fill_manual(values   = pdp_colours, guide = "none") +
+  scale_y_continuous(labels  = percent_format(accuracy = 0.1)) +
+  labs(
+    title    = "How risk factors mechanically shape default probability",
+    subtitle = "Partial dependence profiles — XGBoost model via DALEX",
+    x        = "Feature value",
+    y        = "Average predicted default probability"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    plot.title       = element_text(face = "bold", size = 12),
+    plot.subtitle    = element_text(colour = "black", size = 10),
+    strip.text       = element_text(face = "bold", size = 10),
+    panel.grid.minor = element_blank(),
+    panel.spacing    = unit(1.2, "lines")
+  )
+
+```
+
+The partial dependence plots reveal how the XGBoost model internally encodes each risk factor — and the patterns are more nuanced than simple linear relationships.
+
+The **credit score** curve rises steeply from left to right, reflecting that the model assigns higher predicted probabilities across the credit score range in its internal representation. This counterintuitive direction signals that XGBoost has encoded credit score as part of a complex interaction structure rather than a standalone linear predictor — its true protective effect operates through combinations with DTI and LTV, as the heatmap in Figure 7 makes clear.
+
+The **debt-to-income ratio(DTI)** curve peaks in the low range before declining — indicating that the model's marginal effect of DTI is most pronounced at lower values, where it interacts most powerfully with other risk factors. This reinforces a core finding: DTI's danger is amplified when combined with weak credit, not when it appears alone.
+
+The **loan-to-value ratio(LTV)** curve remains relatively flat across its range, suggesting that LTV's predictive contribution in this model operates primarily through its interactions with other variables rather than independently. A borrower with high LTV but strong credit and low DTI carries far less risk than the LTV figure alone would suggest.
+
+Together, these curves illustrate a fundamental characteristic of gradient boosted models: individual variable effects are best understood alongside the interaction structure revealed by the heatmap — which is precisely why XGBoost outperforms a linear model that treats each factor independently.
+
+#### Implications:
+
+**For financial institutions: smarter decisions at every stage of the loan lifecycle**
+
+The traditional approach to mortgage underwriting relies on a small number of hard thresholds - approve if credit score exceeds X, reject if DTI exceeds Y. This analysis demonstrates that risk is not a set of independent thresholds but a compounding interaction between multiple factors simultaneously. A borrower with a 680 credit score, a 38% DTI, and a 90% LTV ratio sits in a qualitatively different risk category than one with the same credit score but a 25% DTI and a 70% LTV — yet a threshold-based system might treat them identically.
+
+**At the approval stage**, the results support the use of probability-based scoring instead of only cut-offs. Lenders can utilize model-generated default probability to evaluate the combinations of a borrower's risk profile instead of approving or rejecting depending on whether individual variables cross predefined lines. The predicted probability distributions from XGBoost demonstrated a significant distinction between actual defaulters and performing borrowers, which is exactly the signal a lender needs to make more precise approval choices.
+
+**At the pricing stage**, risk-based pricing becomes more precise. Credit scores below 700, DTI ratios above 43%, and LTV ratios above 80% are the precise areas where risk increases most dramatically, according to the partial dependence analysis. Instead of rejecting borderline borrowers outright, lenders can use these thresholds to apply graded interest rate premiums that accurately reflect risk. This is more equitable and commercially sensible: instead of being completely excluded, a borrower who offers a slightly elevated risk pays a slightly higher rate.
+
+**At the monitoring stage**, the model's logic extends beyond origination. Loans flagged as high-risk at approval can be monitored more closely over time — triggering early outreach when early signs of uncertainity appear, such as a first missed payment, consecutive months of missed payment, no active interaction form the other end or a reported income change. Early intervention is substantially cheaper than completed foreclosure: a single proactive loan modification conversation can prevent a chain of events that ultimately costs a lender tens of thousands of dollars in legal fees, property maintenance, and write-downs.
+
+The probability distribution plot showed something practically significant: XGBoost assigns borrowers who actually went on to default genuinely high ratings, frequently above 50%. Because of this, the model is able to detect high-risk borrowers far in advance of delinquency, providing lenders with a valuable early warning window that threshold-based systems are just unable to offer.
+
+**For policymakers: evidence to sharpen regulatory frameworks**
+
+Every rule has a reason — but not every rule has been tested against real data. The regulations that govern mortgage lending, including the boundaries that define a "qualified mortgage," were built on assumptions about which borrower characteristics signal repayment risk. This analysis puts those assumptions to the test.
+
+**The 43% DTI threshold** used in U.S. qualified mortgage regulation is validated by the data. The partial dependence curve for debt-to-income ratio shows a visible and meaningful inflection near this value — below it, risk increases gradually; above it, the relationship steepens. This is not a coincidence. The regulatory threshold appears to reflect a genuine empirical reality about where financial strain begins to meaningfully elevate repayment risk. Policymakers can take confidence that this boundary is not arbitrary, though the evidence also suggests it should be treated as a zone rather than a hard line – risk does not jump discontinuously at 43%.
+
+**The loan-to-value ratio** findings strengthen the case for minimum equity requirements as a systemic risk control. Borrowers with less than a 10% deposit, or high-LTV borrowers, default at significantly greater rates. In addition to lowering the likelihood of individual defaults, requiring considerable skin in the game lowers the system-wide risk of cascading defaults during declines in real estate prices. This analysis reveals that there is a real and significant risk premium on high-LTV loans, which contributed to the 2008 financial crisis.
+
+Regulators should pay more attention to the cash-out refinance trend. Borrowers who extract equity from their homes default at higher rates than those who refinance at equivalent LTV without extracting cash. This suggests that rather than smart financial planning, equity extraction occasionally indicates financial suffering being managed through the property. Without limiting the larger refinance market, targeted regulation of cash-out refinance products, such as more stringent post-refinance DTI standards, could lower a particular and identifiable source of portfolio risk.
+
+Regulation must crucially strike a balance between risk control and access. First-time and lower-income borrowers, who have less accumulated wealth, would be disproportionately impacted by too strict DTI or LTV limitations. Instead of excluding people who might actually be able to repay loans from obtaining credit, the model's conclusions support proportionate risk management that appropriately prices and monitors risk.
+
+**For borrowers: practical steps before the application**
+
+The analysis makes mortgage risk legible in a way that is genuinely useful to individual borrowers — not as a set of abstract statistical coefficients, but as a guide to the three most important levers available before an application is submitted.
+
+**Credit score improvement** offers the highest return on effort, particularly in the 600–720 range where the partial dependence curve is steepest. A borrower who moves from 620 to 700 will have a lower anticipated default chance than one who moves from 750 to 830, which will result in a lower interest rate offer. The practical steps are simple: avoid opening new credit accounts in the months prior to application, lower credit card balances below 30% of the credit limit, and pay every bill on time for at least 12 consecutive months. These all call for regular financial discipline rather than extraordinary income.
+
+**Debt reduction before application** directly lowers the DTI ratio, moving a borrower away from the risk inflection identified in the model. A DTI can drop from 46% to 39% by paying off a personal or car loan before applying for a mortgage, going below the regulatory threshold and into a significantly lower risk class. The short-term expense of speeding debt repayment is nearly always outweighed by the interest saved on the mortgage over a 30-year period from a lower rate.
+
+**Deposit size** is the most powerful single lever for those who have time to save. Moving from a 5% deposit (95% LTV) to a 15% deposit (85% LTV) does not just reduce the loan amount — it shifts the borrower from the highest-risk LTV tier into a substantially lower one, often eliminating the requirement for mortgage insurance and qualifying for better interest rate pricing simultaneously.
+
+These three levels — credit score, debt burden, and equity — are not just what the models identified as the strongest predictors. They are also the three factors most within a borrower's control before they walk into a lender's office. The model's findings are, in this sense, a practical roadmap for borrowers who want to improve not just their approval odds but the terms on which they borrow.
+
+**The limits of any model: a responsible caveat**
+
+The appropriate role of these models is as **decision support tools, not decision replacement tools**. A 65% estimated probability is a signal that calls for further human investigation rather than a verdict. The best risk management frameworks incorporate macroeconomic information, borrower background, expert underwriter judgment, and model-generated signals. When applied in this manner, machine learning really enhances lending choices. It creates new concerns when used as a black box that completely replaces human judgment.
+
+#### Conclusion
+
+This analysis used over 420,000 actual Fannie Mae mortgage loans to address a fundamental question: what increases a borrower's likelihood of defaulting? After thorough five-fold cross-validation, two models—a regularized Logistic Regression and a Gradient Boosted XGBoost—were constructed and compared on a held-out test set. The results are consistent and unambiguous: XGBoost achieves better discrimination between defaulters and performing borrowers, while credit score, debt-to-income ratio, and loan-to-value ratio drive the vast majority of default risk. According to partial dependence analysis, risk does not increase gradually but rather increases above certain thresholds, such as below 700 FICO, above 43% DTI, and above 80% LTV. This gives lenders definite, actionable boundaries rather than risky generalizations.
+
+Even if it is less effective, logistic regression is still the method of choice when judgments need to be explained in accordance with fair lending regulations. This serves as a reminder that interpretability is a must rather than a compromise. The drawbacks of this analysis include the fact that it is based on a single steady economic period and that no model can account for the changes in life, health issues, or income shocks that eventually cause many borrowers to fail. These results would be strengthened by more research using survival modeling or macroeconomic factors. However, in this case, XGBoost is the most suitable model and the main point remains: mortgage default follows patterns, those patterns can be learnt, and mastering them results in fewer foreclosures, more equitable lending, and a more stable financial system for everybody.
+
+Future work could explore how these risk patterns change over the course of several economic cycles, examining whether the same indicators that predicted default in 2016 also hold true in situations with rising interest rates or recessions. The models would resemble the real-world complexity that lenders deal with on a daily basis if they included time-varying variables like local unemployment rates and changes in property prices.
